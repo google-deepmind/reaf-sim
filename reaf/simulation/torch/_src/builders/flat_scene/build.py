@@ -30,6 +30,7 @@ from reaf.simulation.torch._src.common import functional_observation
 from reaf.simulation.torch._src.common import functional_reward
 from reaf.simulation.torch._src.common import functional_termination
 from reaf.simulation.torch._src.common import resetter as resetter_module
+from reaf.simulation.torch._src.common import tensors
 from reaf.simulation.torch._src.common import timeout_termination_checker
 from reaf.simulation.torch._src.core import device_layer as device_layer_module
 from reaf.simulation.torch._src.core import environment
@@ -206,6 +207,7 @@ def build_scene(env_config: config.Environment) -> mujoco.MjSpec:
   return mj_spec
 
 
+@tensors.no_inference_mode()
 def build_device_layer(
     env_config: config.Environment,
 ) -> device_layer_module.DeviceLayer:
@@ -284,6 +286,7 @@ def build_device_layer(
   return device_layer
 
 
+@tensors.no_inference_mode()
 def build_task_layer(
     env_config: config.Environment,
 ) -> task_layer_module.TaskLayer:
@@ -435,6 +438,7 @@ def build_task_layer(
   return task_layer
 
 
+@tensors.no_inference_mode()
 def build_env(
     env_config: config.Environment,
 ) -> environment.Environment:

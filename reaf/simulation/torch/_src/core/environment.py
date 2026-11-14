@@ -200,6 +200,8 @@ class Environment(core_environment.Environment):
   _should_finalize_episode: torch.Tensor  # pyrefly: ignore[bad-override]
   _last_timestep: dm_env.TimeStep
 
+  @tensors.no_inference_mode()
+  @torch.no_grad()
   def __init__(
       self,
       *,
@@ -298,6 +300,12 @@ class Environment(core_environment.Environment):
     self._all_env_mask = torch.ones(
         self.nworld, dtype=torch.bool, device=self._xpu_device
     )
+    self._step_type_mid = torch.tensor(
+        dm_env.StepType.MID, dtype=torch.uint8, device=self._xpu_device
+    )
+    self._step_type_last = torch.tensor(
+        dm_env.StepType.LAST, dtype=torch.uint8, device=self._xpu_device
+    )
 
     # Measurements and features of the latest timestep, recorded to observers
     # and loggers once per returned timestep.
@@ -369,6 +377,7 @@ class Environment(core_environment.Environment):
         observation=observation,
     )
 
+  @tensors.no_inference_mode()
   def reset_with_options(
       self,
       *,
@@ -436,6 +445,7 @@ class Environment(core_environment.Environment):
     # Make sure any early reset after this one triggers `_finalize_episode`.
     self._should_finalize_episode |= env_mask
 
+  @tensors.no_inference_mode()
   @profile.trace(color=profile.Section.ENVIRONMENT)
   def step(
       self, action: gdmr_types.ActionType  # pyrefly: ignore[invalid-type-var]
@@ -496,14 +506,14 @@ class Environment(core_environment.Environment):
     is_terminated = ts_ == termination_checker.TerminationResult.TERMINATE
     is_truncated = ts_ == termination_checker.TerminationResult.TRUNCATE
     is_terminated_or_truncated = torch.logical_or(is_terminated, is_truncated)
-    self._last_timestep.step_type[:] = torch.where(
+    step_type = torch.where(
         is_terminated_or_truncated,
-        dm_env.StepType.LAST,
-        dm_env.StepType.MID,
+        self._step_type_last,
+        self._step_type_mid,
     )
 
     self._last_timestep = dm_env.TimeStep(
-        step_type=self._last_timestep.step_type,
+        step_type=step_type,
         reward=reward,
         discount=torch.where(is_terminated, 0.0, discount),
         observation=observations,
