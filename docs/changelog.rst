@@ -19,6 +19,9 @@ Upcoming Version (not yet released)
 - Added :class:`~reaf.simulation.torch.RangefinderDevice` for site and camera depth sensing.
 - Replaced ``dm-tree`` with ``optree`` (via ``gdm_robotics.interfaces.types``) to remove the transitive ``dm-tree``
   dependency and added Python 3.15 support.
+- Fixed viewer launch on versions of MuJoCo Studio that lack the
+  ``ViewerConfig.private`` option. Requesting private mode on those versions
+  raises a clear error.
 
 Version 1.1.0 (November 23, 2026)
 ---------------------------------
