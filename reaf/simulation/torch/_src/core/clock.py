@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 
+from reaf.simulation.torch._src.common import tensors
 import torch
 
 GLOBAL_STEP_KEY = "global_step"
@@ -56,6 +57,7 @@ class Clock:
   episode_step: torch.Tensor = dataclasses.field(init=False)
   episode_substep: torch.Tensor = dataclasses.field(init=False)
 
+  @tensors.no_inference_mode()
   def __post_init__(self) -> None:
     self.global_step = torch.zeros(
         (), dtype=torch.int64, device=self.xpu_device
