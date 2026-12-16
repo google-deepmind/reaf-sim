@@ -25,6 +25,7 @@ from typing import Union
 
 import mujoco
 import mujoco_warp as mjw
+from reaf.simulation.torch._src.common import tensors
 from reaf.simulation.torch._src.core import clock as clock_module
 from reaf.simulation.torch._src.core import protocols
 from reaf.simulation.torch._src.core import torch_wrapper
@@ -43,6 +44,7 @@ class Simulator(protocols.Simulator):
     - Graph capture management for Warp backend.
   """
 
+  @tensors.no_inference_mode()
   def __init__(
       self,
       *,

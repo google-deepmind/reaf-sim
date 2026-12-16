@@ -26,6 +26,7 @@ from reaf.core import commands_processor as core_commands_processor
 from reaf.core import features_observer as core_features_observer
 from reaf.core import logger as logger_module
 from reaf.simulation.torch._src.common import default_discount_provider
+from reaf.simulation.torch._src.common import tensors
 from reaf.simulation.torch._src.common import zero_reward_provider
 from reaf.simulation.torch._src.core import discount_provider as torch_discount_provider
 from reaf.simulation.torch._src.core import feature_producer as feature_producer_module
@@ -45,6 +46,7 @@ class _ResettableObject(Protocol):
 class TaskLayer:
   """Torch-compatible version of the REAF TaskLayer class."""
 
+  @tensors.no_inference_mode()
   def __init__(  # pylint: disable=useless-parent-delegation
       self,
       *,
@@ -245,6 +247,7 @@ class TaskLayer:
     """Returns the discount spec exposed by the task layer."""
     return self._discount_provider.discount_spec()
 
+  @tensors.no_inference_mode()
   def perform_reset(self, env_mask: torch.Tensor | None = None) -> None:
     """Reset the internal state of the task layer."""
     if env_mask is None:
@@ -252,6 +255,7 @@ class TaskLayer:
     for resettable_object in self._resettable_objects:
       resettable_object.reset(env_mask)
 
+  @tensors.no_inference_mode()
   def check_for_termination(
       self, features: Mapping[str, torch.Tensor]
   ) -> torch.Tensor:
@@ -275,6 +279,7 @@ class TaskLayer:
     """Computes the reward given the features."""
     return self._reward_provider.compute_reward(features)
 
+  @tensors.no_inference_mode()
   def update_metrics(self, features: Mapping[str, torch.Tensor]) -> None:
     """Evaluates per-step metrics and updates internal episodic accumulators.
 

@@ -118,5 +118,36 @@ class TensorsTest(absltest.TestCase):
     torch.testing.assert_close(out["unbatched"], val["unbatched"])
 
 
+  def test_no_inference_mode(self):
+    @tensors.no_inference_mode()
+    def make_state() -> tuple[torch.Tensor, bool, bool]:
+      return (
+          torch.zeros(2),
+          torch.is_inference_mode_enabled(),
+          torch.is_grad_enabled(),
+      )
+
+    _, is_inf, is_grad = make_state()
+    self.assertFalse(is_inf)
+    self.assertTrue(is_grad)
+
+    with torch.no_grad():
+      _, is_inf_ng, is_grad_ng = make_state()
+      self.assertFalse(is_inf_ng)
+      self.assertFalse(is_grad_ng)
+
+    with torch.inference_mode():
+      buf, is_inf_im, is_grad_im = make_state()
+      with tensors.no_inference_mode():
+        ctx_buf = torch.ones(2)
+      self.assertFalse(is_inf_im)
+      self.assertFalse(is_grad_im)
+
+    buf.add_(1.0)
+    ctx_buf.add_(1.0)
+    torch.testing.assert_close(buf, torch.ones(2))
+    torch.testing.assert_close(ctx_buf, torch.full((2,), 2.0))
+
+
 if __name__ == "__main__":
   absltest.main()

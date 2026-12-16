@@ -14,10 +14,54 @@
 
 """Tensor utility functions for simulation."""
 
+from collections.abc import Callable
 from collections.abc import Mapping
+import contextlib
+import functools
+from typing import Any
 from typing import overload
+from typing import ParamSpec
+from typing import TypeVar
 
 import torch
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _NoInferenceMode:
+  """Context manager and decorator that exits `torch.inference_mode`."""
+
+  def __init__(self) -> None:
+    self._stack: contextlib.ExitStack | None = None
+
+  def __enter__(self) -> None:
+    if torch.is_inference_mode_enabled():
+      stack = contextlib.ExitStack()
+      stack.enter_context(torch.inference_mode(False))
+      stack.enter_context(torch.no_grad())
+      self._stack = stack
+
+  def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    if self._stack is not None:
+      stack = self._stack
+      self._stack = None
+      stack.__exit__(exc_type, exc_val, exc_tb)
+
+  def __call__(self, fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    @functools.wraps(fn)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+      if not torch.is_inference_mode_enabled():
+        return fn(*args, **kwargs)
+      with torch.inference_mode(False), torch.no_grad():
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def no_inference_mode() -> _NoInferenceMode:
+  """Exits `torch.inference_mode` without enabling autograd."""
+  return _NoInferenceMode()
 
 
 @overload
