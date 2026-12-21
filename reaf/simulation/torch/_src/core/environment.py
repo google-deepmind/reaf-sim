@@ -38,6 +38,7 @@ from reaf.simulation.torch._src.core import profile
 from reaf.simulation.torch._src.core import protocols
 from reaf.simulation.torch._src.core import reward_provider
 from reaf.simulation.torch._src.core import task_layer as task_layer_module
+from reaf.simulation.torch._src.core import task_state as task_state_module
 from reaf.simulation.torch._src.core import types
 import torch
 
@@ -185,9 +186,9 @@ class _PassThroughObservationSpaceAdapter(
 class Environment(core_environment.Environment):
   """The Robotics Environment Authoring Framework (REAF) Environment class.
 
-  TODO(b/513593452, btaba): Bake in TaskState protocol and
-  get_state()/set_state() public APIs on Environment and TaskLayer to avoid
-  ad-hoc goal state poking.
+  `get_state()` and `set_state()` read and write the task state: the state
+  that the components of the task layer and the adapters declare (see
+  `task_state.Stateful`). The physics state is the simulator's.
   """
 
   _task_layer: task_layer_module.TaskLayer  # pyrefly: ignore[bad-override]
@@ -267,6 +268,14 @@ class Environment(core_environment.Environment):
 
     # Now we can validate the adapters.
     self._validate_adapters_specs()
+
+    # The adapters' state joins the task layer's.
+    for name, adapter in (
+        ("actions", self._action_space_adapter),
+        ("observations", self._observation_space_adapter),
+    ):
+      if isinstance(adapter, task_state_module.Stateful):
+        self._task_layer.state.adopt(adapter, name=name)
 
     self._should_finalize_episode = torch.zeros(
         self._nworld, device=self._xpu_device, dtype=torch.bool
@@ -551,6 +560,18 @@ class Environment(core_environment.Environment):
     # TODO(b/513593452, btaba): Migrate downstream callers
     # to protocols.TorchDeviceLayer and re-tighten this type annotation.
     return self._device_layer
+
+  def get_state(self) -> dict[str, torch.Tensor]:
+    """Returns a copy of the task state, keyed `"<component>/<name>"`."""
+    return self._task_layer.get_state()
+
+  def set_state(
+      self,
+      state: Mapping[str, torch.Tensor],
+      env_mask: torch.Tensor | None = None,
+  ) -> None:
+    """Writes task state into the `env_mask` worlds, e.g. a goal."""
+    self._task_layer.set_state(state, env_mask)
 
   @property
   def task_layer(  # pyrefly: ignore[bad-override]

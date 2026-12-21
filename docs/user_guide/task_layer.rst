@@ -68,6 +68,51 @@ after a reset, so they can advance their state in ``process_commands``.
 Features observers and loggers record once per timestep returned by ``step()``. After an auto-reset, reset environments
 are recorded with their reset (``FIRST``) features.
 
+Task state
+----------
+
+Components that keep state between control steps declare it, so that the environment can read and restore it without
+knowing the components. Such a component derives from :class:`~reaf.simulation.torch.Stateful`, lists its arrays in
+``state_spec()``, calls ``init_state(nworld, xpu_device)`` at the end of ``__init__``, and from then on reads and writes
+them only through ``self.state``, in place:
+
+.. code-block:: python
+
+    import torch
+    from reaf.simulation.torch import FeatureProducer, StateSpec, Stateful
+
+    class GoalProducer(FeatureProducer, Stateful):
+
+      def __init__(self, nworld: int, xpu_device: str):
+        ...
+        self.init_state(nworld, xpu_device)
+
+      def state_spec(self):
+        return {
+            "goal": StateSpec(shape=(3,)),
+            "successes": StateSpec(dtype=torch.int32, persistent=True),
+        }
+
+      def reset(self, env_mask=None):
+        # The declared state of the reset worlds is already back at `initial`.
+        self.state.fill("goal", sample_goals(), env_mask)
+
+:class:`~reaf.simulation.torch.StateSpec` gives the per-world ``shape``, the ``dtype`` and the ``initial`` value (a
+scalar, or a tensor that broadcasts to ``(nworld, *shape)``). ``persistent=True`` state outlives episodes;
+``per_world=False`` state is one array that every world shares, and must be persistent.
+
+:class:`~reaf.simulation.torch.TaskLayer` gathers every declaration into one :class:`~reaf.simulation.torch.TaskState`,
+keyed ``"<component>/<name>"``, and the environment adds the state of its adapters under ``actions/`` and
+``observations/``. The physics state is not part of it.
+
+- ``env.get_state()`` returns a copy of the task state. ``env.set_state(state, env_mask)`` writes it into the
+  ``env_mask`` worlds, e.g. to set a goal or to start a rollout mid-episode; keys left out keep their values.
+- On reset, the task layer first sets the declared state of the reset worlds back to ``initial``, then calls each
+  component's ``reset()``, which can sample new values such as a goal.
+- ``scratch=True`` declares an output buffer: its storage stays fixed for CUDA graphs, but it carries nothing between
+  steps, so ``get_state()``, ``set_state()`` and resets skip it.
+- Every write is in place, so the storage of the state never moves and captured CUDA graphs stay valid.
+
 Rewards
 -------
 

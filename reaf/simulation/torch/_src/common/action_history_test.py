@@ -280,18 +280,18 @@ class ActionHistoryTest(absltest.TestCase):
       hist_out.copy_(feats["a_history"])
 
     run_step()
-    assert h._buffer is not None
-    cur_ptr = h._current_action.data_ptr()
-    buf_ptr = h._buffer.data_ptr()
+    assert "history" in h.state
+    cur_ptr = h.state["current_action"].data_ptr()
+    buf_ptr = h.state["history"].data_ptr()
 
     stream = torch.cuda.Stream(device="cuda:0")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
       run_step()
     stream.synchronize()
-    assert h._buffer is not None
-    self.assertEqual(h._current_action.data_ptr(), cur_ptr)
-    self.assertEqual(h._buffer.data_ptr(), buf_ptr)
+    assert "history" in h.state
+    self.assertEqual(h.state["current_action"].data_ptr(), cur_ptr)
+    self.assertEqual(h.state["history"].data_ptr(), buf_ptr)
 
     h.reset()
     mask.zero_()
@@ -331,17 +331,18 @@ class ActionHistoryTest(absltest.TestCase):
     prev = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-      h.set_actions(init_cur, init_hist, env_mask=mask_tf)
+      h.state.fill("current_action", init_cur, mask_tf)
+      h.state.fill("history", init_hist, mask_tf)
       h.process_commands({"a": act_grad})
       feats = h.produce_features({})
       (feats["a"].sum() + feats["a_history"].sum()).backward()
     finally:
       torch.cuda.set_sync_debug_mode(prev)
 
-    self.assertEqual(h._current_action.data_ptr(), cur_ptr)
-    self.assertEqual(h._buffer.data_ptr(), buf_ptr)
+    self.assertEqual(h.state["current_action"].data_ptr(), cur_ptr)
+    self.assertEqual(h.state["history"].data_ptr(), buf_ptr)
 
-  def test_set_actions_and_multistep_action_rate_bptt(self) -> None:
+  def test_written_state_and_multistep_action_rate_bptt(self) -> None:
     h = action_history.ActionHistory(
         key="a",
         feature_shape=(2,),
@@ -349,13 +350,14 @@ class ActionHistoryTest(absltest.TestCase):
         xpu_device="cpu",
         history_length=2,
     )
-    assert h._buffer is not None
-    ptr_cur = h._current_action.data_ptr()
-    ptr_hist = h._buffer.data_ptr()
+    assert "history" in h.state
+    ptr_cur = h.state["current_action"].data_ptr()
+    ptr_hist = h.state["history"].data_ptr()
 
     a_prev = torch.tensor([[1.0, -1.0], [2.0, 0.0]], requires_grad=True)
     a_prev2 = torch.tensor([[0.5, 0.5], [1.0, 1.0]], requires_grad=True)
-    h.set_actions(a_prev, torch.stack([a_prev2, torch.zeros_like(a_prev2)], 1))
+    h.state["current_action"] = a_prev
+    h.state["history"] = torch.stack([a_prev2, torch.zeros_like(a_prev2)], 1)
 
     a0 = torch.tensor([[3.0, 1.0], [4.0, 2.0]], requires_grad=True)
     a1 = torch.tensor([[2.0, 2.0], [1.0, -1.0]], requires_grad=True)
@@ -385,10 +387,10 @@ class ActionHistoryTest(absltest.TestCase):
 
     with torch.no_grad():
       h.reset(torch.tensor([True, True]))
-    self.assertFalse(h._current_action.requires_grad)
-    self.assertFalse(h._buffer.requires_grad)
-    self.assertEqual(h._current_action.data_ptr(), ptr_cur)
-    self.assertEqual(h._buffer.data_ptr(), ptr_hist)
+    self.assertFalse(h.state["current_action"].requires_grad)
+    self.assertFalse(h.state["history"].requires_grad)
+    self.assertEqual(h.state["current_action"].data_ptr(), ptr_cur)
+    self.assertEqual(h.state["history"].data_ptr(), ptr_hist)
 
 
 if __name__ == "__main__":

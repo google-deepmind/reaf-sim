@@ -684,7 +684,7 @@ class DeltaActionsTest(absltest.TestCase):
     )
 
   def test_scalar_params_and_autograd(self):
-    proc = self._make(scale=0.5, offset=1.0, smoothing=0.5)
+    proc = self._make(scale=0.5, offset=1.0, smoothing=0.5, action_shape=(3,))
     a1 = torch.tensor([[2.0, 4.0, 6.0], [2.0, 4.0, 6.0]], requires_grad=True)
     out1 = proc.process_commands({"actions": a1})["robot/ctrl"]
     a2 = torch.tensor([[2.0, 4.0, 6.0], [2.0, 4.0, 6.0]], requires_grad=True)
@@ -696,15 +696,13 @@ class DeltaActionsTest(absltest.TestCase):
     torch.testing.assert_close(out1[0], torch.tensor([1.5, 2.0, 2.5]))
     torch.testing.assert_close(out2[0], torch.tensor([2.25, 3.5, 4.75]))
 
-  def test_set_position_and_partial_reset_autograd(self) -> None:
+  def test_written_state_and_partial_reset_autograd(self) -> None:
     proc = self._make(scale=0.5, offset=[1.0, 2.0], smoothing=0.5)
-    proc.set_position(
-        torch.tensor([[3.0, 4.0], [5.0, 6.0]]),
-        torch.tensor([[0.4, -0.2], [0.2, 0.6]]),
-        env_mask=torch.tensor([True, False]),
-    )
+    mask = torch.tensor([True, False])
+    proc.state.fill("current_pos", torch.tensor([[3.0, 4.0], [5.0, 6.0]]), mask)
+    proc.state.fill("prev_delta", torch.tensor([[0.4, -0.2], [0.2, 0.6]]), mask)
     torch.testing.assert_close(
-        proc._current_pos, torch.tensor([[3.0, 4.0], [1.0, 2.0]])
+        proc.state["current_pos"], torch.tensor([[3.0, 4.0], [1.0, 2.0]])
     )
 
     a0 = torch.tensor([[2.0, -2.0], [4.0, 2.0]], requires_grad=True)
@@ -720,7 +718,7 @@ class DeltaActionsTest(absltest.TestCase):
 
     with torch.no_grad():
       proc.reset(torch.tensor([True, True]))
-    self.assertFalse(proc._current_pos.requires_grad)
+    self.assertFalse(proc.state["current_pos"].requires_grad)
 
   def test_3d_actions_with_1d_params(self):
     step_actions = torch.tensor([[[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]]])
@@ -730,6 +728,7 @@ class DeltaActionsTest(absltest.TestCase):
           nworld=nworld,
           scale=[0.1, 0.2, 0.3],
           offset=[1.0, 2.0, 3.0],
+          action_shape=(2, 3),
       )
       actions = step_actions.expand(nworld, 2, 3)
       out = proc.process_commands({"actions": actions})["robot/ctrl"]
@@ -745,6 +744,7 @@ class DeltaActionsTest(absltest.TestCase):
         smoothing=0.5,
         nworld=2,
         xpu_device="cuda:0",
+        action_shape=(2,),
     )
     action = torch.ones((2, 2), device="cuda:0")
     mask = torch.zeros(2, dtype=torch.bool, device="cuda:0")
@@ -756,16 +756,16 @@ class DeltaActionsTest(absltest.TestCase):
       out.copy_(proc.process_commands({"actions": action})["robot/ctrl"])
 
     run_step()
-    pos_ptr = proc._current_pos.data_ptr()
-    delta_ptr = proc._prev_delta.data_ptr()
+    pos_ptr = proc.state["current_pos"].data_ptr()
+    delta_ptr = proc.state["prev_delta"].data_ptr()
 
     stream = torch.cuda.Stream(device="cuda:0")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
       run_step()
     stream.synchronize()
-    self.assertEqual(proc._current_pos.data_ptr(), pos_ptr)
-    self.assertEqual(proc._prev_delta.data_ptr(), delta_ptr)
+    self.assertEqual(proc.state["current_pos"].data_ptr(), pos_ptr)
+    self.assertEqual(proc.state["prev_delta"].data_ptr(), delta_ptr)
 
     torch.cuda.synchronize()
     torch.cuda.set_sync_debug_mode("error")
@@ -799,13 +799,14 @@ class DeltaActionsTest(absltest.TestCase):
     prev = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-      proc.set_position(init_pos, init_delta, env_mask=mask_tf)
+      proc.state.fill("current_pos", init_pos, mask_tf)
+      proc.state.fill("prev_delta", init_delta, mask_tf)
       proc.process_commands({"actions": act_g})["robot/ctrl"].sum().backward()
     finally:
       torch.cuda.set_sync_debug_mode(prev)
 
-    self.assertEqual(proc._current_pos.data_ptr(), pos_ptr)
-    self.assertEqual(proc._prev_delta.data_ptr(), delta_ptr)
+    self.assertEqual(proc.state["current_pos"].data_ptr(), pos_ptr)
+    self.assertEqual(proc.state["prev_delta"].data_ptr(), delta_ptr)
 
 
 class EncoderBiasTest(absltest.TestCase):

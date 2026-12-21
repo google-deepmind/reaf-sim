@@ -47,6 +47,7 @@ from reaf.simulation.torch._src.common import tensors
 from reaf.simulation.torch._src.core import simulator as simulator_module
 from reaf.simulation.torch._src.core import substep_commands_processor
 from reaf.simulation.torch._src.core import substep_measurements_processor
+from reaf.simulation.torch._src.core import task_state
 import torch
 
 logger = logging.getLogger(__name__)
@@ -693,7 +694,7 @@ class TransformActions(commands_processor.CommandsProcessor):
     pass
 
 
-class DeltaActions(commands_processor.CommandsProcessor):
+class DeltaActions(commands_processor.CommandsProcessor, task_state.Stateful):
   """Task-level delta action integrator: pos_t = clip(pos_{t-1} + action * scale, min, max).
 
   A stateful ``CommandsProcessor`` that integrates incoming delta actions
@@ -724,6 +725,10 @@ class DeltaActions(commands_processor.CommandsProcessor):
     [0, 1).
   * ``clip`` — optional ``(min, max)`` tuple of bounds (scalar, sequence,
     tensor, or ``None`` for one-sided clipping).
+  * ``action_shape`` — optional per-world shape of the actions, when neither
+    ``scale`` nor ``offset`` has it (both scalars).
+
+  State: ``current_pos`` (starts at ``offset``) and ``prev_delta``.
   """
 
   # TODO(b/535753795): Clean up parameters not needed once sim2real ablation is
@@ -748,6 +753,7 @@ class DeltaActions(commands_processor.CommandsProcessor):
       ) = None,
       nworld: int = 1,
       xpu_device: str = "cuda:0",
+      action_shape: Sequence[int] | None = None,
   ):
     self._name = name
     self._nworld = nworld
@@ -768,8 +774,14 @@ class DeltaActions(commands_processor.CommandsProcessor):
         init_pos = offset_tensor.expand(nworld, *offset_tensor.shape).clone()
       else:
         init_pos = offset_tensor.clone()
-    self._initial_pos = init_pos
-    self._current_pos = init_pos.clone()
+    # The state's shape is fixed here: the broadcast of offset, scale and
+    # action_shape.
+    shape = torch.broadcast_shapes(
+        init_pos.shape[1:], self._scale.shape, tuple(action_shape or ())
+    )
+    extra = len(shape) - (init_pos.ndim - 1)
+    init_pos = init_pos.reshape(nworld, *([1] * extra), *init_pos.shape[1:])
+    self._initial_pos = init_pos.expand(nworld, *shape).clone()
 
     if clip is not None:
       clip_min, clip_max = clip
@@ -791,43 +803,18 @@ class DeltaActions(commands_processor.CommandsProcessor):
       action_clip = (-float(action_clip), float(action_clip))
     self._action_clip = action_clip
     self._smoothing = float(smoothing)
-    self._prev_delta = torch.zeros_like(init_pos)
+    self.init_state(nworld, xpu_device)
+
+  def state_spec(self) -> Mapping[str, task_state.StateSpec]:
+    shape = tuple(self._initial_pos.shape[1:])
+    return {
+        "current_pos": task_state.StateSpec(shape, initial=self._initial_pos),
+        "prev_delta": task_state.StateSpec(shape),
+    }
 
   @property
   def name(self) -> str:
     return self._name
-
-  # TODO(b/513593452): Remove this temporary per-component setter once a unified
-  # TaskState / set_state() mechanism is available.
-  def set_position(
-      self,
-      current_pos: torch.Tensor,
-      prev_delta: torch.Tensor | None = None,
-      *,
-      env_mask: torch.Tensor | None = None,
-  ) -> None:
-    """Overwrites the integrator state, e.g. to start a rollout mid-episode.
-
-    Args:
-      current_pos: Integrated command, shaped like the processor output.
-      prev_delta: Smoothed scaled delta, same shape. If None, it is zeroed.
-      env_mask: Optional boolean mask of shape ``(nworld,)``.
-    """
-    if prev_delta is not None and prev_delta.shape != current_pos.shape:
-      raise ValueError(
-          f"prev_delta has shape {prev_delta.shape}, expected"
-          f" {current_pos.shape}."
-      )
-
-    if self._current_pos.shape != current_pos.shape:
-      self._initial_pos = _expand_to(self._initial_pos, current_pos.shape)
-      self._current_pos = _expand_to(self._current_pos, current_pos.shape)
-      self._prev_delta = _expand_to(self._prev_delta, current_pos.shape)
-
-    pos = current_pos.to(self._current_pos)
-    delta = 0.0 if prev_delta is None else prev_delta.to(self._prev_delta)
-    _grad_safe_masked_fill(self._current_pos, env_mask, pos)
-    _grad_safe_masked_fill(self._prev_delta, env_mask, delta)
 
   def consumed_commands_spec(self) -> Mapping[str, gdmr_types.AnyArraySpec]:
     return {
@@ -847,52 +834,25 @@ class DeltaActions(commands_processor.CommandsProcessor):
     if self._action_clip is not None:
       delta = delta.clamp(min=self._action_clip[0], max=self._action_clip[1])
     scaled_delta = delta * self._scale
-    if self._current_pos.shape != scaled_delta.shape:
-      self._initial_pos = _expand_to(self._initial_pos, scaled_delta.shape)
-      self._current_pos = _expand_to(self._current_pos, scaled_delta.shape)
-      self._prev_delta = _expand_to(self._prev_delta, scaled_delta.shape)
+    current_pos = self.state["current_pos"]
+    if current_pos.shape != scaled_delta.shape:
+      raise ValueError(
+          f"DeltaActions {self._name!r} keeps positions of shape"
+          f" {tuple(current_pos.shape)}, got actions of shape"
+          f" {tuple(scaled_delta.shape)}: pass action_shape."
+      )
     if self._smoothing > 0.0:
+      prev_delta = self.state["prev_delta"]
       scaled_delta = (
           1.0 - self._smoothing
-      ) * scaled_delta + self._smoothing * self._prev_delta
-      self._prev_delta.copy_(scaled_delta)
-    new_pos = self._current_pos + scaled_delta
+      ) * scaled_delta + self._smoothing * prev_delta
+      prev_delta.copy_(scaled_delta)
+    new_pos = current_pos + scaled_delta
     if self._clip_min is not None or self._clip_max is not None:
       new_pos = new_pos.clamp(min=self._clip_min, max=self._clip_max)
-    self._current_pos.copy_(new_pos)
+    current_pos.copy_(new_pos)
     return {self._output_key: new_pos}
 
   def reset(self, env_mask: torch.Tensor | None = None) -> None:
     """Reset integrated positions to initial offsets for given envs."""
-    _grad_safe_masked_fill(self._current_pos, env_mask, self._initial_pos)
-    _grad_safe_masked_fill(self._prev_delta, env_mask, 0.0)
-
-
-def _grad_safe_masked_fill(
-    buf: torch.Tensor,
-    env_mask: torch.Tensor | None,
-    val: torch.Tensor | float,
-) -> None:
-  """In-place masked fill clearing stale autograd links on full/no-grad resets.
-
-  In-place writes under ``torch.no_grad()`` leave any previous ``grad_fn``
-  attached to ``buf``, which would keep an earlier rollout's graph alive.
-  Detaching ``buf`` in place before filling drops the old graph while keeping
-  the buffer's GPU address unchanged for CUDA graphs.
-
-  Args:
-    buf: Directly owned buffer tensor to update in place (not a view).
-    env_mask: Optional boolean mask of shape ``(nworld,)``.
-    val: Value to write into masked environments.
-  """
-  if env_mask is None or not torch.is_grad_enabled():
-    buf.detach_()
-  tensors.masked_fill(buf, env_mask, val)
-
-
-def _expand_to(buf: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
-  if buf.ndim < len(shape):
-    buf = buf.view(
-        buf.shape[0], *([1] * (len(shape) - buf.ndim)), *buf.shape[1:]
-    )
-  return buf.expand(shape).clone()
+    self.state.reset(env_mask)

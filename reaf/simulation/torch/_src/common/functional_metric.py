@@ -19,12 +19,15 @@ from collections.abc import Mapping
 from typing import get_args
 
 from reaf.simulation.torch._src.core import metric_provider
+from reaf.simulation.torch._src.core import task_state
 from reaf.simulation.torch._src.core.types import MetricReduceMode
 from reaf.simulation.torch._src.core.types import MetricTerm
 import torch
 
 
-class FunctionalMetricProvider(metric_provider.MetricProvider):
+class FunctionalMetricProvider(
+    metric_provider.MetricProvider, task_state.Stateful
+):
   """Computes per-step metrics and accumulates episodic reductions."""
 
   def __init__(
@@ -71,29 +74,25 @@ class FunctionalMetricProvider(metric_provider.MetricProvider):
     self._all_env_mask: torch.Tensor = torch.ones(
         nworld, device=self._device, dtype=torch.bool
     )
-    self._step_counts: torch.Tensor = torch.zeros(
-        nworld, device=self._device, dtype=torch.long
-    )
-    self._mean_sums: torch.Tensor | None = None
-    if self._n_mean:
-      self._mean_sums = torch.zeros(
-          (self._n_mean, nworld), device=self._device, dtype=dtype
-      )
-    self._sums: torch.Tensor | None = None
-    if self._n_sum:
-      self._sums = torch.zeros(
-          (self._n_sum, nworld), device=self._device, dtype=dtype
-      )
-    self._maxs: torch.Tensor | None = None
-    if self._n_max:
-      self._maxs = torch.full(
-          (self._n_max, nworld), -torch.inf, device=self._device, dtype=dtype
-      )
-    self._lasts: torch.Tensor | None = None
-    if self._n_last:
-      self._lasts = torch.zeros(
-          (self._n_last, nworld), device=self._device, dtype=dtype
-      )
+    self.init_state(nworld, self._device)
+
+  def state_spec(self) -> Mapping[str, task_state.StateSpec]:
+    """Per world: the steps of the episode so far, and one column per metric."""
+    if not self._ordered_items:
+      return {}
+    spec = {"step_count": task_state.StateSpec((), torch.long)}
+    for key, n, initial in (
+        ("mean_sum", self._n_mean, 0.0),
+        ("sum", self._n_sum, 0.0),
+        ("max", self._n_max, -torch.inf),
+        ("last", self._n_last, 0.0),
+    ):
+      if n:
+        spec[key] = task_state.StateSpec((n,), self._dtype, initial=initial)
+    return spec
+
+  def _column(self, key: str) -> torch.Tensor | None:
+    return self.state[key] if key in self.state else None
 
   def _eval_term(
       self,
@@ -116,8 +115,8 @@ class FunctionalMetricProvider(metric_provider.MetricProvider):
   ) -> None:
     """Evaluates step metrics and updates internal episode accumulators.
 
-    Modifies internal state (`_step_counts`, `_mean_sums`, `_sums`, `_maxs`,
-    `_lasts`); should only be called once per control step by
+    Modifies the state (`step_count`, `mean_sum`, `sum`, `max`, `last`);
+    should only be called once per control step by
     `TaskLayer.update_metrics` (via `Environment.step`).
     """
     if not self._ordered_items:
@@ -127,22 +126,22 @@ class FunctionalMetricProvider(metric_provider.MetricProvider):
             self._eval_term(features, name, func, params)
             for name, func, params in self._ordered_items
         ],
-        dim=0,
+        dim=1,
     )
-    self._step_counts.add_(1)
+    self.state["step_count"].add_(1)
     vals.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
     idx = 0
-    if self._mean_sums is not None:
-      self._mean_sums.add_(vals[idx : idx + self._n_mean])
+    if (mean_sum := self._column("mean_sum")) is not None:
+      mean_sum.add_(vals[:, idx : idx + self._n_mean])
       idx += self._n_mean
-    if self._sums is not None:
-      self._sums.add_(vals[idx : idx + self._n_sum])
+    if (total := self._column("sum")) is not None:
+      total.add_(vals[:, idx : idx + self._n_sum])
       idx += self._n_sum
-    if self._maxs is not None:
-      torch.maximum(self._maxs, vals[idx : idx + self._n_max], out=self._maxs)
+    if (peak := self._column("max")) is not None:
+      torch.maximum(peak, vals[:, idx : idx + self._n_max], out=peak)
       idx += self._n_max
-    if self._lasts is not None:
-      self._lasts.copy_(vals[idx:])
+    if (last := self._column("last")) is not None:
+      last.copy_(vals[:, idx:])
 
   def get_episode_metrics(
       self,
@@ -167,23 +166,23 @@ class FunctionalMetricProvider(metric_provider.MetricProvider):
       return {}
 
     per_world: list[tuple[tuple[str, ...], torch.Tensor]] = []
-    if self._mean_sums is not None:
-      safe_counts = self._step_counts.clamp(min=1).to(self._dtype)
-      per_world.append((self._mean_names, self._mean_sums / safe_counts))
-    if self._sums is not None:
-      per_world.append((self._sum_names, self._sums))
-    if self._maxs is not None:
-      has_steps = self._step_counts > 0
+    step_count = self.state["step_count"][:, None]
+    if (mean_sum := self._column("mean_sum")) is not None:
+      safe_counts = step_count.clamp(min=1).to(self._dtype)
+      per_world.append((self._mean_names, mean_sum / safe_counts))
+    if (total := self._column("sum")) is not None:
+      per_world.append((self._sum_names, total))
+    if (peak := self._column("max")) is not None:
       per_world.append(
-          (self._max_names, torch.where(has_steps, self._maxs, 0.0))
+          (self._max_names, torch.where(step_count > 0, peak, 0.0))
       )
-    if self._lasts is not None:
-      per_world.append((self._last_names, self._lasts))
+    if (last := self._column("last")) is not None:
+      per_world.append((self._last_names, last))
 
     if not reduce:
       by_name: dict[str, torch.Tensor] = {}
       for names, vals in per_world:
-        by_name.update(zip(names, vals.clone().unbind(0), strict=True))
+        by_name.update(zip(names, vals.clone().unbind(1), strict=True))
       return {k: by_name[k] for k in self._key_order}
 
     mask = (
@@ -199,37 +198,16 @@ class FunctionalMetricProvider(metric_provider.MetricProvider):
     n_env = mask.sum().clamp(min=1).to(self._dtype)
     by_name = {}
     for names, vals in per_world:
-      reduced = torch.where(mask, vals, 0.0).sum(dim=-1) / n_env
+      reduced = torch.where(mask[:, None], vals, 0.0).sum(dim=0) / n_env
       by_name.update(zip(names, reduced.unbind(0), strict=True))
     return {k: by_name[k] for k in self._key_order}
 
   def reset(self, env_mask: torch.Tensor | None = None) -> None:
     if not self._ordered_items:
       return
-    if env_mask is None:
-      self._step_counts.zero_()
-      if self._mean_sums is not None:
-        self._mean_sums.zero_()
-      if self._sums is not None:
-        self._sums.zero_()
-      if self._maxs is not None:
-        self._maxs.fill_(-torch.inf)
-      if self._lasts is not None:
-        self._lasts.zero_()
-      return
-
-    mask = env_mask.to(device=self._device, dtype=torch.bool)
-    if mask.shape != (self._nworld,):
+    if env_mask is not None and env_mask.shape != (self._nworld,):
       raise ValueError(
           f"Expected env_mask of shape ({self._nworld},), got"
-          f" {tuple(mask.shape)}."
+          f" {tuple(env_mask.shape)}."
       )
-    self._step_counts.masked_fill_(mask, 0)
-    if self._mean_sums is not None:
-      self._mean_sums.masked_fill_(mask, 0.0)
-    if self._sums is not None:
-      self._sums.masked_fill_(mask, 0.0)
-    if self._maxs is not None:
-      self._maxs.masked_fill_(mask, -torch.inf)
-    if self._lasts is not None:
-      self._lasts.masked_fill_(mask, 0.0)
+    self.state.reset(env_mask)

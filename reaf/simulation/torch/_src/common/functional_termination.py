@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from collections.abc import Set
 
 from reaf.simulation.torch._src.common import curriculum
+from reaf.simulation.torch._src.core import task_state
 from reaf.simulation.torch._src.core import termination_checker
 from reaf.simulation.torch._src.core.types import Term
 import torch
@@ -26,7 +27,9 @@ import torch
 TerminationResult = termination_checker.TerminationResult
 
 
-class FunctionalTerminationChecker(termination_checker.TerminationChecker):
+class FunctionalTerminationChecker(
+    termination_checker.TerminationChecker, task_state.Stateful
+):
   """Wraps callable functions as a termination checker."""
 
   def __init__(
@@ -46,16 +49,22 @@ class FunctionalTerminationChecker(termination_checker.TerminationChecker):
     self._name = name
     self._terms = list(terms)
     self._required_keys = frozenset(required_keys)
-    self._result_buffer: torch.Tensor | None = None
+
+  def state_spec(self) -> Mapping[str, task_state.StateSpec]:
+    # The output buffer: written before it is read.
+    return {
+        "result": task_state.StateSpec(
+            (),
+            torch.int32,
+            initial=TerminationResult.DO_NOT_TERMINATE,
+            scratch=True,
+        )
+    }
 
   def initialize(self, nworld: int, device: torch.device) -> None:
     """Initialize result buffer. Call before check_termination."""
-    self._result_buffer = torch.full(
-        (nworld,),
-        TerminationResult.DO_NOT_TERMINATE,
-        dtype=torch.int32,
-        device=device,
-    )
+    if self.state_view() is None:
+      self.init_state(nworld, device)
 
   @property
   def name(self) -> str:  # pyrefly: ignore[bad-override]
@@ -68,7 +77,7 @@ class FunctionalTerminationChecker(termination_checker.TerminationChecker):
       self, features: Mapping[str, torch.Tensor]
   ) -> torch.Tensor:
     """Run all check functions and combine results."""
-    assert self._result_buffer is not None
+    result = self.state["result"]
     results = []
     for term in self._terms:
       params = (
@@ -77,10 +86,8 @@ class FunctionalTerminationChecker(termination_checker.TerminationChecker):
           else term.params
       )
       results.append(term.func(features, **params))
-    torch.amax(
-        torch.stack(results).to(torch.int32), dim=0, out=self._result_buffer
-    )
-    return self._result_buffer
+    torch.amax(torch.stack(results).to(torch.int32), dim=0, out=result)
+    return result
 
   def reset(self, env_mask: torch.Tensor | None = None) -> None:
     pass
