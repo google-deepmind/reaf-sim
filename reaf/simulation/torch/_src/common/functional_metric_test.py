@@ -57,18 +57,16 @@ class FunctionalMetricProviderTest(absltest.TestCase):
         xpu_device="cpu",
     )
     self.assertEqual(provider._last_names, ("last_m",))
-    assert provider._mean_sums is not None
-    self.assertEqual(provider._mean_sums.shape, (1, 2))
-    assert provider._sums is not None
-    self.assertEqual(provider._sums.shape, (1, 2))
+    self.assertEqual(provider.state["mean_sum"].shape, (2, 1))
+    self.assertEqual(provider.state["sum"].shape, (2, 1))
 
     w0 = torch.tensor([True, False])
     w1 = torch.tensor([False, True])
     both = torch.tensor([True, True])
     none = torch.tensor([False, False])
 
-    # Before any steps (_maxs == -inf, _step_counts == 0), all modes return 0-D
-    # 0.0 without NaN or -inf.
+    # Before any steps (state "max" == -inf, "step_count" == 0), all modes
+    # return 0-D 0.0 without NaN or -inf.
     ep_init = provider.get_episode_metrics(both)
     self.assertEqual(
         list(ep_init.keys()), ["last_m", "mean_m", "max_m", "sum_m"]
@@ -109,7 +107,7 @@ class FunctionalMetricProviderTest(absltest.TestCase):
     for val in ep_none.values():
       torch.testing.assert_close(val, torch.tensor(0.0))
 
-    # Reset world 0 only (_maxs[:, 0] == -inf -> mapped to 0.0 on read).
+    # Reset world 0 only (state "max"[0] == -inf -> mapped to 0.0 on read).
     provider.reset(w0)
     for val in provider.get_episode_metrics(w0).values():
       torch.testing.assert_close(val, torch.tensor(0.0))
@@ -221,12 +219,12 @@ class FunctionalMetricProviderTest(absltest.TestCase):
     provider.update_metrics({"x": torch.tensor([4.0, 8.0])})
     provider.update_metrics({"x": torch.tensor([6.0, 2.0])})
     torch.testing.assert_close(
-        provider._step_counts, torch.tensor([2, 2], dtype=torch.long)
+        provider.state["step_count"], torch.tensor([2, 2], dtype=torch.long)
     )
     both = torch.tensor([True, True])
 
     # Calling get_episode_metrics repeatedly is strictly read-only/idempotent
-    # and never increments _step_counts or mutates internal buffers.
+    # and never increments state "step_count" or mutates internal buffers.
     for _ in range(5):
       ep_view = provider.get_episode_metrics(both)
       torch.testing.assert_close(ep_view["mean_m"], torch.tensor(5.0))
@@ -238,7 +236,7 @@ class FunctionalMetricProviderTest(absltest.TestCase):
       ep_view["injected"] = torch.tensor(1.0)
 
     torch.testing.assert_close(
-        provider._step_counts, torch.tensor([2, 2], dtype=torch.long)
+        provider.state["step_count"], torch.tensor([2, 2], dtype=torch.long)
     )
 
     # Next step still accumulates cleanly from unmodified buffers.

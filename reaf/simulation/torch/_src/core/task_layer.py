@@ -16,7 +16,6 @@
 from collections.abc import Mapping
 from collections.abc import Sequence
 import itertools
-from typing import Any
 from typing import Protocol
 
 from dm_env import specs
@@ -31,6 +30,7 @@ from reaf.simulation.torch._src.core import discount_provider as torch_discount_
 from reaf.simulation.torch._src.core import feature_producer as feature_producer_module
 from reaf.simulation.torch._src.core import metric_provider as torch_metric_provider
 from reaf.simulation.torch._src.core import reward_provider as torch_reward_provider
+from reaf.simulation.torch._src.core import task_state as task_state_module
 from reaf.simulation.torch._src.core import termination_checker as core_termination_checker
 import torch
 
@@ -112,9 +112,6 @@ class TaskLayer:
         self._resettable_objects.append(resettable_object)
 
     self._nworld = nworld
-    self._termination_buffer: Any = torch.full(
-        (nworld,), fill_value=0, dtype=torch.int32, device=xpu_device
-    )
 
     self._components_by_name = {}
     all_components = (
@@ -130,6 +127,44 @@ class TaskLayer:
       if name_attr:
         name = name_attr() if callable(name_attr) else name_attr
         self._components_by_name[name] = c
+
+    # Every component's state, in one place that the environment can read,
+    # set and swap.
+    self._state = task_state_module.TaskState(nworld, xpu_device)
+    self._own_state = self._state.declare(
+        "task_layer",
+        {
+            "termination": task_state_module.StateSpec(
+                (), torch.int32, scratch=True
+            )
+        },
+    )
+    adopted = set()
+    for c in itertools.chain(self._resettable_objects, features_observers):
+      if isinstance(c, task_state_module.Stateful) and id(c) not in adopted:
+        adopted.add(id(c))
+        self._state.adopt(c)
+
+  @property
+  def _termination_buffer(self) -> torch.Tensor:
+    return self._own_state["termination"]
+
+  @property
+  def state(self) -> task_state_module.TaskState:
+    """The state of every component, keyed `"<component>/<name>"`."""
+    return self._state
+
+  def get_state(self) -> dict[str, torch.Tensor]:
+    """Returns a copy of the state of every component."""
+    return self._state.snapshot()
+
+  def set_state(
+      self,
+      state: Mapping[str, torch.Tensor],
+      env_mask: torch.Tensor | None = None,
+  ) -> None:
+    """Writes `state` into the `env_mask` worlds, e.g. to start mid-episode."""
+    self._state.set(state, env_mask)
 
   def commands_spec(
       self,
@@ -249,6 +284,9 @@ class TaskLayer:
     """Reset the internal state of the task layer."""
     if env_mask is None:
       env_mask = self._all_env_mask
+    # Declared state goes back to its initial value first; reset hooks then do
+    # whatever else a component needs, such as sampling a new goal.
+    self._state.reset(env_mask)
     for resettable_object in self._resettable_objects:
       resettable_object.reset(env_mask)
 
@@ -256,18 +294,17 @@ class TaskLayer:
       self, features: Mapping[str, torch.Tensor]
   ) -> torch.Tensor:
     """Checks for termination."""
-    self._termination_buffer[:] = (
-        core_termination_checker.TerminationResult.DO_NOT_TERMINATE
-    )
+    result = self._termination_buffer
+    result[:] = core_termination_checker.TerminationResult.DO_NOT_TERMINATE
     for termination_checker in self._termination_checkers:
       term = termination_checker.check_termination(features)
-      self._termination_buffer.copy_(
-          core_termination_checker.TerminationResult.combine(
-              self._termination_buffer,  # pyrefly: ignore[bad-argument-type]
+      result.copy_(
+          core_termination_checker.TerminationResult.combine(  # pyrefly: ignore[bad-argument-type]
+              result,  # pyrefly: ignore[bad-argument-type]
               term,  # pyrefly: ignore[bad-argument-type]
           )
       )
-    return self._termination_buffer
+    return result
 
   def compute_reward(
       self, features: Mapping[str, torch.Tensor]

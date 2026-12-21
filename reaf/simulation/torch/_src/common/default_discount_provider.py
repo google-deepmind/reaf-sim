@@ -26,12 +26,15 @@ from collections.abc import Mapping
 from dm_env import specs
 import numpy as np
 from reaf.simulation.torch._src.core import discount_provider
+from reaf.simulation.torch._src.core import task_state
 from reaf.simulation.torch._src.core import termination_checker
 import torch
 
 
 # TODO(reaf): add test.
-class DefaultDiscountProvider(discount_provider.DiscountProvider):
+class DefaultDiscountProvider(
+    discount_provider.DiscountProvider, task_state.Stateful
+):
   """Computes a constant discount given the termination state.
 
   This provider returns a discount of 0.0 in case of termination and 1.0
@@ -42,23 +45,28 @@ class DefaultDiscountProvider(discount_provider.DiscountProvider):
   """
 
   def __init__(self, nworld: int, xpu_device: str):
-    self._discount = torch.zeros(nworld, dtype=torch.float32, device=xpu_device)
+    self.init_state(nworld, xpu_device)
+
+  def state_spec(self) -> Mapping[str, task_state.StateSpec]:
+    # The output buffer: written before it is read.
+    return {"discount": task_state.StateSpec((), scratch=True)}
 
   def name(self) -> str:
-    return 'default_discount'
+    return "default_discount"
 
   def compute_discount(
       self,
       required_features: Mapping[str, torch.Tensor],
       termination_state: torch.Tensor,
   ) -> torch.Tensor:
-    self._discount[:] = ~termination_checker.TerminationResult.is_terminated(
+    discount = self.state["discount"]
+    discount[:] = ~termination_checker.TerminationResult.is_terminated(
         termination_state  # pyrefly: ignore[bad-argument-type]
     )
-    return self._discount
+    return discount
 
   def discount_spec(self) -> specs.Array:
-    return specs.Array(shape=(), dtype=np.float32, name='discount')
+    return specs.Array(shape=(), dtype=np.float32, name="discount")
 
   def required_features_keys(self) -> set[str]:
     return set()

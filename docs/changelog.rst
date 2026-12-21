@@ -1,6 +1,39 @@
 Changelog
 =========
 
+Unreleased
+----------
+
+.. admonition:: Breaking changes
+   :class: attention
+
+   - :class:`~reaf.simulation.torch.DeltaActions` fixes the shape of its state at construction, from the broadcast of
+     ``scale``, ``offset`` and the new ``action_shape`` argument, instead of on the first step. Actions of another
+     shape now raise a ``ValueError``.
+
+     **Migration:** When ``scale`` and ``offset`` are both scalars (or ``offset`` is ``None``) and actions have a
+     feature dimension, pass ``action_shape`` (e.g. ``action_shape=(num_actions,)``).
+   - Removed ``ActionHistory.set_actions`` and ``DeltaActions.set_position``.
+
+     **Migration:** Write the state with :meth:`~reaf.simulation.torch.Environment.set_state` (keys
+     ``"<name>/current_action"``, ``"<name>/history"``, ``"<name>/current_pos"`` and ``"<name>/prev_delta"``), or
+     with ``component.state.fill(name, value, env_mask)`` on a component used on its own. State left out keeps its
+     value: ``set_actions`` without ``history`` also filled every history slot, and ``set_position`` without
+     ``prev_delta`` zeroed it.
+
+- Added :class:`~reaf.simulation.torch.StateSpec`, :class:`~reaf.simulation.torch.TaskState` and the
+  :class:`~reaf.simulation.torch.Stateful` mixin: task-side components declare the state they keep between control
+  steps in ``state_spec()``, and :class:`~reaf.simulation.torch.TaskLayer` gathers it into one
+  :class:`~reaf.simulation.torch.TaskState` keyed ``"<component>/<name>"``.
+- Added :meth:`~reaf.simulation.torch.Environment.get_state` and :meth:`~reaf.simulation.torch.Environment.set_state`,
+  and ``state``, :meth:`~reaf.simulation.torch.TaskLayer.get_state` and
+  :meth:`~reaf.simulation.torch.TaskLayer.set_state` on :class:`~reaf.simulation.torch.TaskLayer`, to read and write
+  the task state, e.g. to start a rollout mid-episode.
+- :class:`~reaf.simulation.torch.ActionHistory`, :class:`~reaf.simulation.torch.DeltaActions`,
+  :class:`~reaf.simulation.torch.FunctionalObservationAdapter` and
+  :class:`~reaf.simulation.torch.FunctionalMetricProvider` declare their state. On reset, the task layer sets declared
+  state back to its initial value before calling the components' ``reset()``.
+
 Version 1.1.1 (December 16, 2026)
 ---------------------------------
 

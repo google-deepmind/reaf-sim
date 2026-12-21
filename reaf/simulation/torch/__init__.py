@@ -113,6 +113,7 @@ from reaf.simulation.torch._src.core import simulator
 from reaf.simulation.torch._src.core import substep_commands_processor
 from reaf.simulation.torch._src.core import substep_measurements_processor
 from reaf.simulation.torch._src.core import task_layer
+from reaf.simulation.torch._src.core import task_state
 from reaf.simulation.torch._src.core import termination_checker
 from reaf.simulation.torch._src.core import torch_wrapper
 from reaf.simulation.torch._src.core import types
@@ -143,6 +144,9 @@ from reaf.simulation.torch._src.core.simulator import Simulator
 from reaf.simulation.torch._src.core.substep_commands_processor import SubstepCommandsProcessor
 from reaf.simulation.torch._src.core.substep_measurements_processor import SubstepMeasurementsProcessor
 from reaf.simulation.torch._src.core.task_layer import TaskLayer
+from reaf.simulation.torch._src.core.task_state import Stateful
+from reaf.simulation.torch._src.core.task_state import StateSpec
+from reaf.simulation.torch._src.core.task_state import TaskState
 from reaf.simulation.torch._src.core.termination_checker import TerminationChecker
 from reaf.simulation.torch._src.core.torch_wrapper import JointType
 from reaf.simulation.torch._src.core.torch_wrapper import MjField

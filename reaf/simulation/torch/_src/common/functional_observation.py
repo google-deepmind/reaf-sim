@@ -23,6 +23,7 @@ from reaf.simulation.torch._src.builders.flat_scene import config
 from reaf.simulation.torch._src.common import noise as noise_module
 from reaf.simulation.torch._src.common import tensors
 from reaf.simulation.torch._src.core import observation_space_adapter
+from reaf.simulation.torch._src.core import task_state
 from reaf.simulation.torch._src.core import types
 import torch
 
@@ -43,7 +44,7 @@ def _move_tensors_to_device(
 
 
 class FunctionalObservationAdapter(
-    observation_space_adapter.ObservationSpaceAdapter
+    observation_space_adapter.ObservationSpaceAdapter, task_state.Stateful
 ):
   """Wraps a set of ObsGroups as an ObservationSpaceAdapter.
 
@@ -85,11 +86,13 @@ class FunctionalObservationAdapter(
     self._scales = {g: {} for g in observations}
     self._offsets = {g: {} for g in observations}
     self._clips = {g: {} for g in observations}
-    # Observations `[t - H, ..., t - 1, t]` of history terms.
+    # State keys, by group and term: the observations `[t - H, ..., t - 1, t]`
+    # of history terms, the per-step noise of the current control step, and
+    # the per-episode biases.
+    self._state_specs: dict[str, task_state.StateSpec] = {}
     self._history_buffers = {g: {} for g in observations}
     self._noise_samplers = {g: {} for g in observations}
     self._noise_ops = {g: {} for g in observations}
-    # Per-step noise of the current control step.
     self._noise_samples = {g: {} for g in observations}
     self._bias_samplers = {g: {} for g in observations}
     self._bias_buffers = {g: {} for g in observations}
@@ -149,10 +152,10 @@ class FunctionalObservationAdapter(
                 "nworld must be provided when using history_length > 0"
                 f" (term '{name}' in group '{group_name}')"
             )
-          self._history_buffers[group_name][name] = torch.zeros(
-              (nworld, 1 + history_length, *base_shape),
-              dtype=torch_dtype,
-              device=self._xpu_device,
+          key = f"{group_name}/{name}/history"
+          self._history_buffers[group_name][name] = key
+          self._state_specs[key] = task_state.StateSpec(
+              (1 + history_length, *base_shape), torch_dtype
           )
           # If history_length > 0, we stack frames along channels and
           # preserve 2D spatial shape so CNNModel can initialize Conv2D layers
@@ -191,8 +194,12 @@ class FunctionalObservationAdapter(
                 noise_config
             )
             # Drawn here too so that reads are valid before the first hook.
-            self._noise_samples[group_name][name] = self._sample_noise(
-                group_name, name, torch_dtype
+            key = f"{group_name}/{name}/noise"
+            self._noise_samples[group_name][name] = key
+            self._state_specs[key] = task_state.StateSpec(
+                tuple(base_shape),
+                torch_dtype,
+                initial=self._sample_noise(group_name, name, torch_dtype),
             )
           bias_config = term.bias
           if bias_config is not None:
@@ -207,12 +214,18 @@ class FunctionalObservationAdapter(
             bias_op = noise_module.resolve_op(bias_config)
             self._bias_samplers[group_name][name] = bias_sampler
             self._bias_ops[group_name][name] = bias_op
-            self._bias_buffers[group_name][name] = noise_module.sample_bias(
-                bias_sampler,
-                bias_op,
-                (nworld, *base_shape),
+            key = f"{group_name}/{name}/bias"
+            self._bias_buffers[group_name][name] = key
+            self._state_specs[key] = task_state.StateSpec(
+                tuple(base_shape),
                 torch_dtype,
-                self._xpu_device,
+                initial=noise_module.sample_bias(
+                    bias_sampler,
+                    bias_op,
+                    (nworld, *base_shape),
+                    torch_dtype,
+                    self._xpu_device,
+                ),
             )
 
       # Build spec for the group.
@@ -230,6 +243,10 @@ class FunctionalObservationAdapter(
         self._specs[group_name] = next(iter(group_specs.values()))
       else:
         raise ValueError(f"ObsGroup '{group_name}' has no terms.")
+    self.init_state(nworld, self._xpu_device)
+
+  def state_spec(self) -> Mapping[str, task_state.StateSpec]:
+    return dict(self._state_specs)
 
   def reset(self, env_mask: torch.Tensor | None = None) -> None:
     """Resamples the per-episode biases of the `env_mask` worlds.
@@ -237,7 +254,8 @@ class FunctionalObservationAdapter(
     ``on_begin_stepping()`` then refills the history of these worlds.
     """
     for group_name, group_biases in self._bias_buffers.items():
-      for name, buf in group_biases.items():
+      for name, key in group_biases.items():
+        buf = self.state[key]
         new_bias = noise_module.sample_bias(
             self._bias_samplers[group_name][name],
             self._bias_ops[group_name][name],
@@ -260,7 +278,8 @@ class FunctionalObservationAdapter(
     """Draws per-step noise and pushes the new observation into the history."""
     self._redraw_noise(env_mask=None)
     for group_name, group_buffers in self._history_buffers.items():
-      for name, buf in group_buffers.items():
+      for name, key in group_buffers.items():
+        buf = self.state[key]
         obs = self._get_history_obs(group_name, name, features)
         buf.copy_(torch.cat([buf[:, 1:], obs.unsqueeze(1)], dim=1))
 
@@ -272,7 +291,8 @@ class FunctionalObservationAdapter(
     """Draws noise and fills every history slot of the `env_mask` worlds."""
     self._redraw_noise(env_mask)
     for group_name, group_buffers in self._history_buffers.items():
-      for name, buf in group_buffers.items():
+      for name, key in group_buffers.items():
+        buf = self.state[key]
         obs = self._get_history_obs(group_name, name, features)
         tensors.masked_fill(buf, env_mask, obs.unsqueeze(1))
 
@@ -296,7 +316,7 @@ class FunctionalObservationAdapter(
       for name, term in term_group.terms.items():
         if name in self._history_buffers[group_name]:
           # Copied: the hooks update the buffer in place.
-          buf = self._history_buffers[group_name][name]
+          buf = self.state[self._history_buffers[group_name][name]]
           if buf.ndim == 5:
             # (B, 1 + history_length, C, H, W) -> (B, (1 + H) * C, H, W)
             value = buf.flatten(1, 2).clone()
@@ -332,12 +352,12 @@ class FunctionalObservationAdapter(
     if name in self._bias_buffers[group_name]:
       value = noise_module.apply_bias(
           value,
-          self._bias_buffers[group_name][name],
+          self.state[self._bias_buffers[group_name][name]],
           self._bias_ops[group_name][name],
       )
 
     if name in self._noise_samples[group_name]:
-      noise = self._noise_samples[group_name][name]
+      noise = self.state[self._noise_samples[group_name][name]]
       if value.shape[0] != noise.shape[0]:
         raise ValueError(
             f"Observation term '{name}' in group '{group_name}' has noise"
@@ -372,7 +392,7 @@ class FunctionalObservationAdapter(
       features: Mapping[str, torch.Tensor],
   ) -> torch.Tensor:
     """Returns the observation of a history term, shaped like one slot."""
-    buf = self._history_buffers[group_name][name]
+    buf = self.state[self._history_buffers[group_name][name]]
     term = self._observations[group_name].terms[name]
     obs = self._get_obs(group_name, name, term, features)
     return obs.reshape(buf.shape[0], *buf.shape[2:]).to(buf.dtype)
@@ -393,6 +413,7 @@ class FunctionalObservationAdapter(
   def _redraw_noise(self, env_mask: torch.Tensor | None) -> None:
     """Draws new per-step noise for the `env_mask` worlds."""
     for group_name, group_samples in self._noise_samples.items():
-      for name, samples in group_samples.items():
+      for name, key in group_samples.items():
+        samples = self.state[key]
         new_samples = self._sample_noise(group_name, name, samples.dtype)
         tensors.masked_fill(samples, env_mask, new_samples)
