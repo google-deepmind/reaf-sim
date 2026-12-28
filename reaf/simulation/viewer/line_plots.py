@@ -175,11 +175,12 @@ class MultiLinePlot:
       ValueError: If a key corresponding to a legend name is not found in
         the `y` dictionary.
     """
-    for i, name in enumerate(self._data_dicts.keys()):
+    # Validate the entire sample before advancing any of the line buffers.
+    for name in self._data_dicts:
       if name not in y:
         raise ValueError(f'{name} not found in `y`.')
 
-      data = self._data_dicts[name]
+    for i, (name, data) in enumerate(self._data_dicts.items()):
       data.append([x, y[name]])
 
       self._fig.linepnt[i] = len(data)
