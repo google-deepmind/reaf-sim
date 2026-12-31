@@ -125,8 +125,15 @@ class MultiLinePlot:
       colors: An optional dictionary mapping legend names to RGB color tuples.
         If not provided, colors will be generated automatically by evenly
         spacing hues in the HSV color space.
+
+    Raises:
+      ValueError: If legends are empty, repeated, or exceed figure capacity.
     """
     n_plots = len(legends)
+    if not 1 <= n_plots <= mujoco.mjMAXLINE:
+      raise ValueError(f'Expected between 1 and {mujoco.mjMAXLINE} legends.')
+    if len(set(legends)) != n_plots:
+      raise ValueError('Line legends must be unique.')
 
     self._fig = mujoco.MjvFigure()
     mujoco.mjv_defaultFigure(self._fig)
